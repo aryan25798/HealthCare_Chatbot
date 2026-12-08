@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "careroute-healthcare": {
+      "command": "backend/.venv/Scripts/python.exe",
+      "args": ["backend/mcp_server.py"],
+      "env": {
+        "LLM_ENABLED": "false"
+      }
+    }
+  }
+}
