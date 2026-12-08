@@ -17,6 +17,7 @@ from app.models import (  # noqa: F401
     ai_usage,
     appointment,
     conversation,
+    knowledge,
     patient_session,
     specialist,
     staff,

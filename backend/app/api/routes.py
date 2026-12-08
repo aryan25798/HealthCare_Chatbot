@@ -9,6 +9,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.adapters.hospital_adapter import get_hospital_adapter
 from app.config import Settings, get_settings
 from app.database.session import get_db
 from app.models.ai_usage import AiUsageLog
@@ -17,6 +18,7 @@ from app.models.specialist import Specialist
 from app.models.staff import StaffUser
 from app.schemas.triage import (
     AiUsageOut,
+    AppointmentCancelResponse,
     AppointmentRecord,
     AppointmentStatus,
     ChatRequest,
@@ -24,7 +26,10 @@ from app.schemas.triage import (
     ConfirmBookingRequest,
     ConverseRequest,
     ConverseResponse,
+    KnowledgeDocCreate,
+    KnowledgeDocOut,
     LogEntry,
+    RescheduleBookingRequest,
     SessionCreateRequest,
     SessionResponse,
     SpecialistCreate,
@@ -40,6 +45,7 @@ from app.services.conversation_service import ConversationManager
 from app.services.dispatcher import Dispatcher
 from app.services.emergency_checker import EmergencySafetyChecker
 from app.services.gemini_router import GeminiRouter
+from app.services.knowledge_service import HospitalKnowledgeService
 from app.services.logging_service import LoggingService
 from app.services.openai_router import HybridTriageRouter, OpenAIRouter
 from app.services.retention_service import RetentionService
@@ -522,19 +528,125 @@ def converse_stream(
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
 ):
-    """Server-Sent Events endpoint streaming the AI response and final structured metadata."""
+    """Server-Sent Events endpoint streaming native LLM tokens and final structured metadata."""
 
     def event_generator():
+        started = time.perf_counter()
+        conv = ConversationManager(db)
+        logger = LoggingService(db)
+        patient_id = session.patient_id
+
         try:
-            result = _execute_converse_turn(payload, session.patient_id, db, settings)
-            # Stream reply in natural word-boundary chunks
-            words = result.reply.split(" ")
-            chunk_size = 4
-            for i in range(0, len(words), chunk_size):
-                piece = " ".join(words[i : i + chunk_size])
-                if i + chunk_size < len(words):
-                    piece += " "
-                yield f"event: delta\ndata: {json.dumps({'text': piece})}\n\n"
+            emergency_decision = EmergencySafetyChecker().check_text(payload.message)
+            if emergency_decision is not None:
+                emergency_reply = (
+                    f"URGENT SAFETY NOTICE: Your message describes warning signs that require immediate "
+                    f"emergency medical attention ({emergency_decision.reason}).\n\n"
+                    f"• Call {settings.emergency_number} immediately.\n"
+                    f"• Call ambulance {settings.ambulance_number} where appropriate.\n"
+                    f"• Do not travel alone.\n\n"
+                    f"This is not a medical diagnosis."
+                )
+                elapsed_ms = int((time.perf_counter() - started) * 1000)
+                conv.append_message(patient_id, "user", payload.message)
+                conv.append_message(patient_id, "assistant", emergency_reply)
+                logger.record(
+                    patient_id=patient_id,
+                    route="EMERGENCY",
+                    priority="EMERGENCY",
+                    source_used="NONE",
+                    status="EMERGENCY",
+                    duration_ms=elapsed_ms,
+                )
+                result = ConverseResponse(
+                    reply=emergency_reply,
+                    provider="safety_engine",
+                    model="deterministic",
+                    duration_ms=elapsed_ms,
+                    emergency=True,
+                    emergency_contacts={
+                        "emergency": settings.emergency_number,
+                        "ambulance": settings.ambulance_number,
+                    },
+                )
+                yield f"event: delta\ndata: {json.dumps({'text': emergency_reply})}\n\n"
+                yield f"event: done\ndata: {result.model_dump_json()}\n\n"
+                return
+
+            history = conv.get_history(patient_id)
+            gateway = PolicyControlledToolGateway(db=db, settings=settings, patient_id=patient_id)
+            orchestrator = AgentOrchestrator(settings=settings, gateway=gateway)
+
+            final_turn = None
+            try:
+                for kind, data in orchestrator.run_stream(
+                    history=history,
+                    user_message=payload.message,
+                    provider=payload.provider,
+                    model=payload.model,
+                ):
+                    if kind == "delta":
+                        yield f"event: delta\ndata: {json.dumps({'text': data})}\n\n"
+                    elif kind == "done":
+                        final_turn = data
+            except ProviderUnavailableError as exc:
+                elapsed_ms = int((time.perf_counter() - started) * 1000)
+                chosen_prov = payload.provider or settings.ai_provider
+                db.add(
+                    AiUsageLog(
+                        patient_id=patient_id,
+                        provider=chosen_prov,
+                        model=payload.model or (settings.gemini_model if chosen_prov == "gemini" else settings.openai_model),
+                        prompt_tokens=0,
+                        completion_tokens=0,
+                        duration_ms=elapsed_ms,
+                        success=False,
+                    )
+                )
+                db.commit()
+                logger.record(
+                    patient_id=patient_id,
+                    route="AI_CHAT",
+                    priority="NORMAL",
+                    source_used="NONE",
+                    status="FAILED",
+                    duration_ms=elapsed_ms,
+                    error_message=str(exc),
+                )
+                yield f"event: error\ndata: {json.dumps({'detail': str(exc)})}\n\n"
+                return
+
+            if final_turn is None:
+                yield f"event: error\ndata: {json.dumps({'detail': 'No response produced by AI agent.'})}\n\n"
+                return
+
+            conv.append_message(patient_id, "user", payload.message)
+            conv.append_message(patient_id, "assistant", final_turn.reply)
+            usage = final_turn.token_usage or {}
+            db.add(
+                AiUsageLog(
+                    patient_id=patient_id,
+                    provider=final_turn.provider,
+                    model=final_turn.model,
+                    prompt_tokens=int(usage.get("prompt_tokens", 0)),
+                    completion_tokens=int(usage.get("completion_tokens", 0)),
+                    duration_ms=final_turn.duration_ms,
+                    success=True,
+                )
+            )
+            db.commit()
+
+            result = ConverseResponse(
+                reply=final_turn.reply,
+                provider=final_turn.provider,
+                model=final_turn.model,
+                duration_ms=final_turn.duration_ms,
+                emergency=False,
+                doctor=final_turn.doctor,
+                booking_proposal=final_turn.booking_proposal,
+                tools_invoked=final_turn.tools_invoked,
+                token_usage=final_turn.token_usage,
+            )
             yield f"event: done\ndata: {result.model_dump_json()}\n\n"
         except HTTPException as exc:
             yield f"event: error\ndata: {json.dumps({'detail': exc.detail})}\n\n"
@@ -562,19 +674,15 @@ def confirm_appointment_booking(
     settings: Settings = Depends(get_settings),
 ) -> AppointmentStatus:
     """Explicitly confirm and book a specific doctor slot for the active patient session."""
-    gateway = PolicyControlledToolGateway(db=db, settings=settings, patient_id=session.patient_id)
-    candidate = (
-        gateway._find_gp_by_id(payload.doctor_id)
-        if payload.doctor_type == "GENERAL"
-        else gateway._find_specialist_by_id(payload.doctor_id)
-    )
+    adapter = get_hospital_adapter(db, settings)
+    candidate = adapter.find_doctor_by_id(payload.doctor_id, payload.doctor_type)
     if candidate is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Active doctor {payload.doctor_id} not found.",
         )
 
-    booking = AppointmentService(db).book_first_available_slot(
+    booking = adapter.book_slot(
         patient_id=session.patient_id,
         doctor=candidate,
         doctor_type=payload.doctor_type,
@@ -591,6 +699,88 @@ def confirm_appointment_booking(
         error_message=None if booking.booked else booking.message,
     )
     return booking
+
+
+@router.get("/appointments/{appointment_id}/slots")
+def get_reschedule_slots(
+    appointment_id: int,
+    session: PatientSession = Depends(require_patient_session),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, object]:
+    """Return unbooked slots for the doctor of an appointment owned by this patient."""
+    appt = AppointmentService(db).get_patient_appointment(session.patient_id, appointment_id)
+    if appt is None:
+        raise HTTPException(status_code=404, detail="Appointment not found.")
+    adapter = get_hospital_adapter(db, settings)
+    candidate = adapter.find_doctor_by_id(appt.doctor_id, appt.doctor_type)
+    if candidate is None:
+        raise HTTPException(status_code=404, detail="Assigned doctor is no longer active.")
+    slots = adapter.get_unbooked_slots(candidate)
+    return {"appointment_id": appt.id, "doctor_id": appt.doctor_id, "available_slots": slots}
+
+
+@router.patch("/appointments/{appointment_id}/reschedule", response_model=AppointmentStatus)
+def reschedule_appointment(
+    appointment_id: int,
+    payload: RescheduleBookingRequest,
+    session: PatientSession = Depends(require_patient_session),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> AppointmentStatus:
+    """Reschedule an existing patient appointment atomically."""
+    svc = AppointmentService(db)
+    appt = svc.get_patient_appointment(session.patient_id, appointment_id)
+    if appt is None:
+        raise HTTPException(status_code=404, detail="Appointment not found.")
+    adapter = get_hospital_adapter(db, settings)
+    candidate = adapter.find_doctor_by_id(appt.doctor_id, appt.doctor_type)
+    if candidate is None:
+        raise HTTPException(status_code=404, detail="Assigned doctor is no longer active.")
+
+    outcome = svc.reschedule_appointment(
+        patient_id=session.patient_id,
+        appointment_id=appointment_id,
+        doctor=candidate,
+        new_slot=payload.slot,
+    )
+    LoggingService(db).record(
+        patient_id=session.patient_id,
+        route=appt.doctor_type,
+        priority="NORMAL",
+        source_used="EXCEL" if appt.doctor_type == "GENERAL" else "DB",
+        doctor_id=appt.doctor_id,
+        status="RESCHEDULED" if outcome.booked else "FAILED",
+        duration_ms=0,
+        error_message=None if outcome.booked else outcome.message,
+    )
+    return outcome
+
+
+@router.delete("/appointments/{appointment_id}", response_model=AppointmentCancelResponse)
+def cancel_appointment(
+    appointment_id: int,
+    session: PatientSession = Depends(require_patient_session),
+    db: Session = Depends(get_db),
+) -> AppointmentCancelResponse:
+    """Cancel an appointment owned by the current patient and free the slot."""
+    cancelled = AppointmentService(db).cancel_appointment(session.patient_id, appointment_id)
+    if cancelled is None:
+        raise HTTPException(status_code=404, detail="Appointment not found.")
+    LoggingService(db).record(
+        patient_id=session.patient_id,
+        route=cancelled.doctor_type,
+        priority="NORMAL",
+        source_used="EXCEL" if cancelled.doctor_type == "GENERAL" else "DB",
+        doctor_id=cancelled.doctor_id,
+        status="CANCELLED",
+        duration_ms=0,
+    )
+    return AppointmentCancelResponse(
+        cancelled=True,
+        appointment_id=appointment_id,
+        message=f"Cancelled appointment with {cancelled.doctor_name} ({cancelled.slot}).",
+    )
 
 
 @router.post("/staff/login", response_model=StaffLoginResponse)
@@ -780,6 +970,47 @@ def admin_run_retention_purge(
     """Admin-only endpoint to purge expired sessions and records past retention_days."""
     days = retention_days if retention_days is not None else settings.data_retention_days
     return RetentionService(db).purge_old_records(days)
+
+
+@router.get("/admin/knowledge", response_model=list[KnowledgeDocOut])
+def admin_list_knowledge(
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    _admin: StaffUser = Depends(require_admin_role),
+    db: Session = Depends(get_db),
+) -> list[KnowledgeDocOut]:
+    """Admin-only paginated list of hospital knowledge base articles."""
+    rows = HospitalKnowledgeService(db).list_docs(limit=limit, offset=offset)
+    return [KnowledgeDocOut.model_validate(r) for r in rows]
+
+
+@router.post("/admin/knowledge", response_model=KnowledgeDocOut)
+def admin_create_knowledge(
+    payload: KnowledgeDocCreate,
+    _admin: StaffUser = Depends(require_admin_role),
+    db: Session = Depends(get_db),
+) -> KnowledgeDocOut:
+    """Admin-only endpoint to publish a clinician/operations-verified knowledge article."""
+    row = HospitalKnowledgeService(db).create_doc(
+        title=payload.title,
+        category=payload.category,
+        content=payload.content,
+        verified_by=payload.verified_by,
+    )
+    return KnowledgeDocOut.model_validate(row)
+
+
+@router.patch("/admin/knowledge/{doc_id}/toggle", response_model=KnowledgeDocOut)
+def admin_toggle_knowledge(
+    doc_id: int,
+    _admin: StaffUser = Depends(require_admin_role),
+    db: Session = Depends(get_db),
+) -> KnowledgeDocOut:
+    """Admin-only endpoint to activate or archive a knowledge article."""
+    row = HospitalKnowledgeService(db).toggle_doc(doc_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Knowledge article not found.")
+    return KnowledgeDocOut.model_validate(row)
 
 
 @router.get("/logs", response_model=list[LogEntry])

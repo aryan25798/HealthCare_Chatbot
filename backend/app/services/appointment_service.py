@@ -121,3 +121,75 @@ class AppointmentService:
                 slot=slot,
                 message=f"Slot {slot} for {doctor_name} is already booked.",
             )
+
+    def get_patient_appointment(
+        self, patient_id: str, appointment_id: int
+    ) -> Optional[Appointment]:
+        """Return an appointment only if it belongs to patient_id."""
+        return self.db.execute(
+            select(Appointment).where(
+                Appointment.id == appointment_id,
+                Appointment.patient_id == patient_id,
+            )
+        ).scalars().first()
+
+    def cancel_appointment(
+        self, patient_id: str, appointment_id: int
+    ) -> Optional[Appointment]:
+        """Cancel and free a patient's booked slot atomically."""
+        row = self.get_patient_appointment(patient_id, appointment_id)
+        if row is None:
+            return None
+        self.db.delete(row)
+        self.db.commit()
+        return row
+
+    def reschedule_appointment(
+        self,
+        patient_id: str,
+        appointment_id: int,
+        doctor: DoctorCandidate,
+        new_slot: str,
+    ) -> AppointmentStatus:
+        """Atomically move an existing appointment to new_slot; preserves old slot on conflict."""
+        row = self.get_patient_appointment(patient_id, appointment_id)
+        if row is None:
+            return AppointmentStatus(
+                booked=False,
+                doctor_id=doctor.doctor_id,
+                slot=None,
+                message="Appointment not found for this patient session.",
+            )
+        requested = new_slot.strip()
+        if requested not in doctor.available_slots:
+            return AppointmentStatus(
+                booked=False,
+                doctor_id=doctor.doctor_id,
+                slot=requested,
+                message=f"Requested slot {requested} is not valid for {doctor.name}.",
+            )
+        if row.slot == requested:
+            return AppointmentStatus(
+                booked=True,
+                doctor_id=doctor.doctor_id,
+                slot=requested,
+                message=f"Appointment is already scheduled with {doctor.name} at {requested}.",
+            )
+        row.slot = requested
+        try:
+            self.db.commit()
+            self.db.refresh(row)
+            return AppointmentStatus(
+                booked=True,
+                doctor_id=doctor.doctor_id,
+                slot=requested,
+                message=f"Appointment rescheduled with {doctor.name} to {requested}.",
+            )
+        except IntegrityError:
+            self.db.rollback()
+            return AppointmentStatus(
+                booked=False,
+                doctor_id=doctor.doctor_id,
+                slot=requested,
+                message=f"Slot {requested} for {doctor.name} is already booked.",
+            )

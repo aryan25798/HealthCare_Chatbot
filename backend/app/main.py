@@ -14,6 +14,7 @@ from sqlalchemy import text
 from app.api.routes import router as api_router
 from app.config import get_settings
 from app.database.session import SessionLocal, init_db
+from app.services.knowledge_service import HospitalKnowledgeService
 from app.services.logging_service import LoggingService
 from app.services.retention_service import RetentionService
 from app.services.session_service import SessionService
@@ -32,6 +33,7 @@ async def lifespan(_app: FastAPI):
     ensure_sample_gp_excel(Path(settings.gp_excel_path))
     with SessionLocal() as db:
         seed_specialists(db)
+        HospitalKnowledgeService(db).seed_defaults()
         SessionService(db).cleanup_expired_sessions()
         RetentionService(db).purge_old_records(settings.data_retention_days)
     yield
@@ -53,7 +55,7 @@ def create_app() -> FastAPI:
         CORSMiddleware,
         allow_origins=settings.cors_origins,
         allow_credentials=True,
-        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=[
             "Content-Type",
             "Authorization",

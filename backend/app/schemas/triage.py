@@ -167,6 +167,61 @@ class ConfirmBookingRequest(BaseModel):
     slot: str = Field(..., min_length=1, max_length=64)
 
 
+class RescheduleBookingRequest(BaseModel):
+    """Request to move an existing appointment to another open slot."""
+
+    slot: str = Field(..., min_length=1, max_length=64)
+
+    @field_validator("slot")
+    @classmethod
+    def slot_not_blank(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("Slot must not be empty.")
+        return stripped
+
+
+class AppointmentCancelResponse(BaseModel):
+    """Confirmation of appointment cancellation."""
+
+    cancelled: bool
+    appointment_id: int
+    message: str
+
+
+KnowledgeCategory = Literal[
+    "departments",
+    "diagnostics",
+    "insurance",
+    "visiting",
+    "preparation",
+    "general",
+]
+
+
+class KnowledgeDocCreate(BaseModel):
+    """Admin request to create a clinician/operations-verified hospital knowledge entry."""
+
+    title: str = Field(..., min_length=3, max_length=160)
+    category: KnowledgeCategory = "general"
+    content: str = Field(..., min_length=10, max_length=2000)
+    verified_by: str = Field(..., min_length=2, max_length=120)
+
+
+class KnowledgeDocOut(BaseModel):
+    """Hospital knowledge document record."""
+
+    id: int
+    title: str
+    category: str
+    content: str
+    verified_by: str
+    active: bool
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
 class StaffLoginRequest(BaseModel):
     username: str = Field(..., min_length=1, max_length=64)
     password: str = Field(..., min_length=1, max_length=128)

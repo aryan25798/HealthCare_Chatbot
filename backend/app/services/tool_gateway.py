@@ -8,13 +8,17 @@ from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.adapters.hospital_adapter import HospitalBookingAdapter, get_hospital_adapter
 from app.config import Settings
-from app.models.specialist import Specialist
-from app.schemas.triage import DoctorCandidate, SpecialtyType
+from app.schemas.triage import DoctorCandidate, KnowledgeCategory, SpecialtyType
 from app.services.appointment_service import AppointmentService
+from app.services.knowledge_service import HospitalKnowledgeService
 from app.services.logging_service import LoggingService
-from app.sources.db_specialist_source import DbSpecialistSource
-from app.sources.excel_gp_source import EXCEL_HEADERS, ExcelGpSource, ensure_sample_gp_excel
+
+
+class SearchKnowledgeArgs(BaseModel):
+    query: str = Field(..., min_length=2, max_length=200)
+    category: Optional[KnowledgeCategory] = None
 
 
 class SearchSpecialistsArgs(BaseModel):
@@ -47,6 +51,21 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {},
             "required": [],
+        },
+    },
+    {
+        "name": "search_hospital_knowledge",
+        "description": "Search clinician-verified hospital policies, diagnostic preparation (fasting/ultrasound), insurance/TPA desk, visiting hours, and check-in instructions.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "category": {
+                    "type": "string",
+                    "enum": ["departments", "diagnostics", "insurance", "visiting", "preparation", "general"],
+                },
+            },
+            "required": ["query"],
         },
     },
     {
@@ -112,12 +131,19 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
 class PolicyControlledToolGateway:
     """Validates, authorizes, and executes allowlisted hospital tools for the AI agent."""
 
-    def __init__(self, db: Session, settings: Settings, patient_id: str) -> None:
+    def __init__(
+        self,
+        db: Session,
+        settings: Settings,
+        patient_id: str,
+        adapter: Optional[HospitalBookingAdapter] = None,
+    ) -> None:
         self.db = db
         self.settings = settings
         self.patient_id = patient_id
         self.logger = LoggingService(db)
         self.appointment_service = AppointmentService(db)
+        self.adapter = adapter or get_hospital_adapter(db, settings)
         self._doctor_source_used: Optional[str] = None
         self.last_doctor: Optional[dict[str, Any]] = None
         self.last_slots: list[str] = []
@@ -125,63 +151,10 @@ class PolicyControlledToolGateway:
         self.tools_invoked: list[str] = []
 
     def _find_gp_by_id(self, doctor_id: str) -> Optional[DoctorCandidate]:
-        from pathlib import Path
-
-        excel_path = ensure_sample_gp_excel(Path(self.settings.gp_excel_path))
-
-        wb = openpyxl.load_workbook(excel_path, read_only=True, data_only=True)
-        try:
-            rows = list(wb.active.iter_rows(values_only=True))
-            if not rows:
-                return None
-            headers = [str(c).strip() if c is not None else "" for c in rows[0]]
-            idx = {n: i for i, n in enumerate(headers)}
-            if not set(EXCEL_HEADERS).issubset(idx.keys()):
-                return None
-            for row in rows[1:]:
-                if not row or all(c is None for c in row):
-                    continue
-                if str(row[idx["doctor_id"]]).strip() != doctor_id:
-                    continue
-                active_val = row[idx["active"]]
-                is_active = active_val is True or str(active_val).strip().lower() in {"true", "1", "yes"}
-                if not is_active:
-                    return None
-                slots = [s.strip() for s in str(row[idx["slot_times"]] or "").split(",") if s.strip()]
-                return DoctorCandidate(
-                    doctor_id=doctor_id,
-                    name=_sanitize_untrusted_text(row[idx["name"]]),
-                    qualification_or_specialty=_sanitize_untrusted_text(row[idx["qualification"]]),
-                    description=_sanitize_untrusted_text(row[idx["description"]]),
-                    available_slots=slots,
-                    source="EXCEL",
-                )
-            return None
-        finally:
-            wb.close()
+        return self.adapter.find_doctor_by_id(doctor_id, "GENERAL")
 
     def _find_specialist_by_id(self, doctor_id: str) -> Optional[DoctorCandidate]:
-        match = re.fullmatch(r"SP(\d+)", (doctor_id or "").strip())
-        if not match:
-            return None
-        spec_pk = int(match.group(1))
-        row = self.db.execute(
-            select(Specialist).where(Specialist.id == spec_pk, Specialist.active.is_(True))
-        ).scalars().first()
-        if row is None:
-            return None
-        try:
-            slots = json.loads(row.available_slots)
-        except (json.JSONDecodeError, TypeError):
-            slots = [s.strip() for s in str(row.available_slots).split(",") if s.strip()]
-        return DoctorCandidate(
-            doctor_id=f"SP{row.id:03d}",
-            name=_sanitize_untrusted_text(row.name),
-            qualification_or_specialty=_sanitize_untrusted_text(row.specialty),
-            description=_sanitize_untrusted_text(row.description),
-            available_slots=[str(s).strip() for s in slots if str(s).strip()],
-            source="DB",
-        )
+        return self.adapter.find_doctor_by_id(doctor_id, "SPECIALIST")
 
     def execute(self, tool_name: str, raw_args: dict[str, Any]) -> dict[str, Any]:
         """Execute an allowlisted tool with strict schema & policy checks."""
@@ -209,11 +182,27 @@ class PolicyControlledToolGateway:
                     "ambulance_number": self.settings.ambulance_number,
                 }
 
+            if tool_name == "search_hospital_knowledge":
+                args = SearchKnowledgeArgs.model_validate(raw_args)
+                matches = HospitalKnowledgeService(self.db).search(
+                    query=args.query, category=args.category, top_k=3
+                )
+                sanitized = [
+                    {
+                        "title": _sanitize_untrusted_text(str(m["title"])),
+                        "category": str(m["category"]),
+                        "content": _sanitize_untrusted_text(str(m["content"])),
+                        "verified_by": _sanitize_untrusted_text(str(m["verified_by"])),
+                    }
+                    for m in matches
+                ]
+                return {"found": bool(sanitized), "articles": sanitized}
+
             if tool_name == "search_general_physicians":
                 if self._doctor_source_used == "DB":
                     return {"error": "Policy violation: cannot query GP Excel after querying Specialist DB in the same turn."}
                 self._doctor_source_used = "EXCEL"
-                gp = ExcelGpSource(self.settings.gp_excel_path).get_available_gp()
+                gp = self.adapter.find_general_physician()
                 if gp is None:
                     self.logger.record(
                         patient_id=self.patient_id,
@@ -224,12 +213,12 @@ class PolicyControlledToolGateway:
                         duration_ms=0,
                     )
                     return {"found": False, "message": "No active GP available. Refer to nearest hospital OPD."}
-                slots = self.appointment_service.get_unbooked_slots(gp)
+                slots = self.adapter.get_unbooked_slots(gp)
                 doc = {
                     "doctor_id": gp.doctor_id,
-                    "name": gp.name,
-                    "qualification_or_specialty": gp.qualification_or_specialty,
-                    "description": gp.description,
+                    "name": _sanitize_untrusted_text(gp.name),
+                    "qualification_or_specialty": _sanitize_untrusted_text(gp.qualification_or_specialty),
+                    "description": _sanitize_untrusted_text(gp.description),
                     "doctor_type": "GENERAL",
                     "available_slots": slots,
                 }
@@ -251,7 +240,7 @@ class PolicyControlledToolGateway:
                     return {"error": "Policy violation: cannot query Specialist DB after querying GP Excel in the same turn."}
                 args = SearchSpecialistsArgs.model_validate(raw_args)
                 self._doctor_source_used = "DB"
-                spec = DbSpecialistSource(self.db).get_specialist_by_specialty(args.specialty)
+                spec = self.adapter.find_specialist(args.specialty)
                 if spec is None:
                     self.logger.record(
                         patient_id=self.patient_id,
@@ -262,12 +251,12 @@ class PolicyControlledToolGateway:
                         duration_ms=0,
                     )
                     return {"found": False, "message": f"No active {args.specialty} specialist available."}
-                slots = self.appointment_service.get_unbooked_slots(spec)
+                slots = self.adapter.get_unbooked_slots(spec)
                 doc = {
                     "doctor_id": spec.doctor_id,
-                    "name": spec.name,
-                    "qualification_or_specialty": spec.qualification_or_specialty,
-                    "description": spec.description,
+                    "name": _sanitize_untrusted_text(spec.name),
+                    "qualification_or_specialty": _sanitize_untrusted_text(spec.qualification_or_specialty),
+                    "description": _sanitize_untrusted_text(spec.description),
                     "doctor_type": "SPECIALIST",
                     "available_slots": slots,
                 }
@@ -293,7 +282,7 @@ class PolicyControlledToolGateway:
                 )
                 if candidate is None:
                     return {"found": False, "available_slots": [], "message": "Doctor not found."}
-                slots = self.appointment_service.get_unbooked_slots(candidate)
+                slots = self.adapter.get_unbooked_slots(candidate)
                 self.last_slots = slots
                 return {"found": True, "doctor_id": candidate.doctor_id, "available_slots": slots}
 
@@ -306,7 +295,7 @@ class PolicyControlledToolGateway:
                 )
                 if candidate is None:
                     return {"proposed": False, "message": "Doctor not found."}
-                slots = self.appointment_service.get_unbooked_slots(candidate)
+                slots = self.adapter.get_unbooked_slots(candidate)
                 if args.slot not in slots:
                     return {
                         "proposed": False,

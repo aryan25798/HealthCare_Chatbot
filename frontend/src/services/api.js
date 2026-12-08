@@ -368,3 +368,72 @@ export const adminToggleStaff = (token, id) =>
 
 export const adminListAiUsage = (token, limit = 25, offset = 0) =>
   adminFetch(`/api/admin/ai-usage?limit=${limit}&offset=${offset}`, token);
+
+export const adminListKnowledge = (token, limit = 50, offset = 0) =>
+  adminFetch(`/api/admin/knowledge?limit=${limit}&offset=${offset}`, token);
+
+export const adminCreateKnowledge = (token, payload) =>
+  adminFetch("/api/admin/knowledge", token, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+
+export const adminToggleKnowledge = (token, id) =>
+  adminFetch(`/api/admin/knowledge/${id}/toggle`, token, { method: "PATCH" });
+
+export async function fetchRescheduleSlots(appointmentId, sessionToken) {
+  const response = await fetch(`${API_BASE_URL}/api/appointments/${appointmentId}/slots`, {
+    headers: {
+      Accept: "application/json",
+      "X-Patient-Session": sessionToken,
+    },
+  });
+  if (!response.ok) {
+    throw new Error(`Unable to load open slots (${response.status})`);
+  }
+  return response.json();
+}
+
+export async function rescheduleAppointment(appointmentId, slot, sessionToken) {
+  const response = await fetch(`${API_BASE_URL}/api/appointments/${appointmentId}/reschedule`, {
+    method: "PATCH",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      "X-Patient-Session": sessionToken,
+    },
+    body: JSON.stringify({ slot }),
+  });
+  if (!response.ok) {
+    let detail = `Reschedule failed (${response.status})`;
+    try {
+      const err = await response.json();
+      if (typeof err?.detail === "string") detail = err.detail;
+    } catch {
+      // ignore
+    }
+    throw new Error(detail);
+  }
+  return response.json();
+}
+
+export async function cancelAppointment(appointmentId, sessionToken) {
+  const response = await fetch(`${API_BASE_URL}/api/appointments/${appointmentId}`, {
+    method: "DELETE",
+    headers: {
+      Accept: "application/json",
+      "X-Patient-Session": sessionToken,
+    },
+  });
+  if (!response.ok) {
+    let detail = `Cancellation failed (${response.status})`;
+    try {
+      const err = await response.json();
+      if (typeof err?.detail === "string") detail = err.detail;
+    } catch {
+      // ignore
+    }
+    throw new Error(detail);
+  }
+  return response.json();
+}

@@ -37,6 +37,7 @@ def init_db(target_engine=None) -> None:
         ai_usage,
         appointment,
         conversation,
+        knowledge,
         patient_session,
         specialist,
         staff,

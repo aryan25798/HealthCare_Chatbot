@@ -1,10 +1,13 @@
 import { useCallback, useState } from "react";
 import {
+  adminCreateKnowledge,
   adminCreateSpecialist,
   adminCreateStaff,
   adminListAiUsage,
+  adminListKnowledge,
   adminListSpecialists,
   adminListStaff,
+  adminToggleKnowledge,
   adminToggleSpecialist,
   adminToggleStaff,
   fetchLogs,
@@ -41,6 +44,13 @@ export function AuditLogsPage() {
   });
 
   const [aiUsage, setAiUsage] = useState([]);
+  const [knowledgeDocs, setKnowledgeDocs] = useState([]);
+  const [newDoc, setNewDoc] = useState({
+    title: "",
+    category: "general",
+    content: "",
+    verified_by: "",
+  });
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
@@ -104,6 +114,8 @@ export function AuditLogsPage() {
         setStaffUsers(await adminListStaff(session.token, 50, 0));
       } else if (tab === "ai") {
         setAiUsage(await adminListAiUsage(session.token, 50, 0));
+      } else if (tab === "kb") {
+        setKnowledgeDocs(await adminListKnowledge(session.token, 50, 0));
       }
     } catch (err) {
       setError(err.message || "Failed to load data.");
@@ -221,6 +233,9 @@ export function AuditLogsPage() {
             </button>
             <button type="button" className={portalTab === "ai" ? "btn-primary" : "btn-secondary"} onClick={() => switchPortalTab("ai")}>
               AI Usage
+            </button>
+            <button type="button" className={portalTab === "kb" ? "btn-primary" : "btn-secondary"} onClick={() => switchPortalTab("kb")}>
+              Hospital KB
             </button>
           </>
         )}
@@ -424,6 +439,74 @@ export function AuditLogsPage() {
               ))}
             </tbody>
           </table>
+        </div>
+      )}
+
+      {portalTab === "kb" && isAdmin && (
+        <div>
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (!session?.token) return;
+              setError("");
+              try {
+                await adminCreateKnowledge(session.token, newDoc);
+                setNewDoc({ title: "", category: "general", content: "", verified_by: "" });
+                setKnowledgeDocs(await adminListKnowledge(session.token, 50, 0));
+              } catch (err) {
+                setError(err.message || "Failed to publish knowledge article.");
+              }
+            }}
+            className="sheet-section"
+            style={{ marginBottom: "1rem" }}
+          >
+            <h3 style={{ margin: "0 0 0.65rem", fontSize: "0.95rem" }}>Publish Verified Hospital Knowledge</h3>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: "0.5rem" }}>
+              <input className="field-input" placeholder="Article Title" required value={newDoc.title} onChange={(e) => setNewDoc((p) => ({ ...p, title: e.target.value }))} />
+              <select className="field-input" value={newDoc.category} onChange={(e) => setNewDoc((p) => ({ ...p, category: e.target.value }))}>
+                <option value="general">general</option>
+                <option value="departments">departments</option>
+                <option value="diagnostics">diagnostics</option>
+                <option value="preparation">preparation</option>
+                <option value="insurance">insurance</option>
+                <option value="visiting">visiting</option>
+              </select>
+              <input className="field-input" placeholder="Verified By (e.g. Chief Medical Officer)" required value={newDoc.verified_by} onChange={(e) => setNewDoc((p) => ({ ...p, verified_by: e.target.value }))} />
+              <input className="field-input" placeholder="Policy / Prep Content" required value={newDoc.content} onChange={(e) => setNewDoc((p) => ({ ...p, content: e.target.value }))} />
+            </div>
+            <button type="submit" className="btn-primary" style={{ marginTop: "0.65rem" }}>Publish Article</button>
+          </form>
+
+          <div className="table-wrap">
+            <table className="logs-table">
+              <thead>
+                <tr><th>ID</th><th>Title</th><th>Category</th><th>Verified By</th><th>Status</th><th>Action</th></tr>
+              </thead>
+              <tbody>
+                {knowledgeDocs.map((doc) => (
+                  <tr key={doc.id}>
+                    <td>{doc.id}</td>
+                    <td>{doc.title}</td>
+                    <td>{doc.category}</td>
+                    <td>{doc.verified_by}</td>
+                    <td>{doc.active ? "Active" : "Archived"}</td>
+                    <td>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        onClick={async () => {
+                          await adminToggleKnowledge(session.token, doc.id);
+                          setKnowledgeDocs(await adminListKnowledge(session.token, 50, 0));
+                        }}
+                      >
+                        {doc.active ? "Archive" : "Activate"}
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
     </section>
