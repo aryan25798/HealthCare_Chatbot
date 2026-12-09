@@ -2,12 +2,14 @@ import { useCallback, useEffect, useState } from "react";
 import {
   cancelAppointment,
   fetchMyAppointments,
+  fetchMyNotifications,
   fetchRescheduleSlots,
   rescheduleAppointment,
 } from "../services/api";
 
 export function MyAppointmentsPage({ sessionToken, patientId, isOnline }) {
   const [appointments, setAppointments] = useState([]);
+  const [notifications, setNotifications] = useState([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -21,13 +23,18 @@ export function MyAppointmentsPage({ sessionToken, patientId, isOnline }) {
   const loadAppointments = useCallback(async () => {
     if (!sessionToken) {
       setAppointments([]);
+      setNotifications([]);
       return;
     }
     setLoading(true);
     setError("");
     try {
-      const rows = await fetchMyAppointments(sessionToken);
+      const [rows, notifs] = await Promise.all([
+        fetchMyAppointments(sessionToken),
+        fetchMyNotifications(sessionToken),
+      ]);
       setAppointments(Array.isArray(rows) ? rows : []);
+      setNotifications(Array.isArray(notifs) ? notifs : []);
     } catch (err) {
       setError(err.message || "Unable to load appointments.");
     } finally {
@@ -102,7 +109,7 @@ export function MyAppointmentsPage({ sessionToken, patientId, isOnline }) {
     <section className="page-container" aria-label="My Appointments">
       <h2 style={{ margin: "0 0 0.25rem", fontSize: "1.2rem" }}>My Appointments</h2>
       <p style={{ margin: "0 0 1rem", fontSize: "0.86rem", color: "var(--text-secondary)" }}>
-        Confirmed appointments for your current session ({patientId}).
+        Appointments and notifications for your current session ({patientId}).
       </p>
 
       {!isOnline && (
@@ -134,34 +141,49 @@ export function MyAppointmentsPage({ sessionToken, patientId, isOnline }) {
           {appointments.map((appt) => {
             const isEditing = rescheduleTargetId === appt.id;
             const isBusy = busyId === appt.id;
+            const isLocked = appt.status === "CANCELLED" || appt.status === "COMPLETED";
             return (
               <article key={appt.id} className="sheet-section">
                 <div style={{ display: "flex", justifyContent: "space-between", gap: "0.5rem", flexWrap: "wrap", alignItems: "center" }}>
-                  <strong>{appt.doctor_name}</strong>
-                  <span className="badge badge-neutral">{appt.slot}</span>
+                  <div>
+                    <strong>{appt.doctor_name}</strong>{" "}
+                    {appt.booking_ref && (
+                      <span style={{ fontSize: "0.78rem", color: "var(--text-muted)" }}>
+                        ({appt.booking_ref})
+                      </span>
+                    )}
+                  </div>
+                  <div style={{ display: "flex", gap: "0.35rem", alignItems: "center" }}>
+                    <span className="badge badge-neutral">
+                      {appt.appointment_date ? `${appt.appointment_date} · ` : ""}{appt.slot}
+                    </span>
+                    <span className="badge badge-neutral">{appt.status || "CONFIRMED"}</span>
+                  </div>
                 </div>
                 <p style={{ margin: "0.25rem 0 0.65rem", fontSize: "0.84rem", color: "var(--text-secondary)" }}>
-                  {appt.doctor_type} · Booked {new Date(appt.created_at).toLocaleString()}
+                  {appt.department || appt.doctor_type} · {appt.branch || "Main Campus"} · ₹{appt.consultation_fee ?? 500}
                 </p>
 
-                <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    disabled={isBusy || !isOnline}
-                    onClick={() => handleStartReschedule(appt)}
-                  >
-                    Reschedule
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    disabled={isBusy || !isOnline}
-                    onClick={() => handleCancel(appt)}
-                  >
-                    {isBusy ? "Updating..." : "Cancel Appointment"}
-                  </button>
-                </div>
+                {!isLocked && (
+                  <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      disabled={isBusy || !isOnline}
+                      onClick={() => handleStartReschedule(appt)}
+                    >
+                      Reschedule
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      disabled={isBusy || !isOnline}
+                      onClick={() => handleCancel(appt)}
+                    >
+                      {isBusy ? "Updating..." : "Cancel Appointment"}
+                    </button>
+                  </div>
+                )}
 
                 {isEditing && (
                   <div style={{ marginTop: "0.75rem", paddingTop: "0.75rem", borderTop: "1px solid var(--border-subtle)" }}>
@@ -206,6 +228,27 @@ export function MyAppointmentsPage({ sessionToken, patientId, isOnline }) {
               </article>
             );
           })}
+        </div>
+      )}
+
+      {notifications.length > 0 && (
+        <div style={{ marginTop: "1.5rem" }}>
+          <h3 style={{ margin: "0 0 0.5rem", fontSize: "1rem" }}>Notifications</h3>
+          <div style={{ display: "flex", flexDirection: "column", gap: "0.5rem" }}>
+            {notifications.map((n) => (
+              <div key={n.id} className="sheet-section" style={{ padding: "0.65rem 0.85rem" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", fontSize: "0.82rem" }}>
+                  <strong>{n.title}</strong>
+                  <span style={{ color: "var(--text-muted)" }}>
+                    {n.channel} · {n.delivery_status}
+                  </span>
+                </div>
+                <p style={{ margin: "0.2rem 0 0", fontSize: "0.84rem", color: "var(--text-secondary)" }}>
+                  {n.message}
+                </p>
+              </div>
+            ))}
+          </div>
         </div>
       )}
     </section>

@@ -29,7 +29,7 @@ describe("CareRoute Conversational AI Frontend", () => {
   });
 
   it("handles natural greeting without showing premature doctor card or intake form", async () => {
-    vi.spyOn(globalThis, "fetch").mockImplementation((url) => {
+    vi.spyOn(globalThis, "fetch").mockImplementation((url, options) => {
       if (String(url).endsWith("/health")) {
         return Promise.resolve({ ok: true, json: async () => ({ status: "ok", llm_enabled: true }) });
       }
@@ -89,7 +89,7 @@ describe("CareRoute Conversational AI Frontend", () => {
   });
 
   it("renders tool-retrieved doctor and confirms appointment via /api/appointments/confirm", async () => {
-    vi.spyOn(globalThis, "fetch").mockImplementation((url) => {
+    vi.spyOn(globalThis, "fetch").mockImplementation((url, options) => {
       if (String(url).endsWith("/health")) {
         return Promise.resolve({ ok: true, json: async () => ({ status: "ok", llm_enabled: true }) });
       }
@@ -129,6 +129,18 @@ describe("CareRoute Conversational AI Frontend", () => {
           ])
         );
       }
+      if (String(url).endsWith("/api/patients/me") && (!options || !options.method || options.method === "GET")) {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ registered: false, profile: null }),
+        });
+      }
+      if (String(url).endsWith("/api/patients/me") && options?.method === "POST") {
+        return Promise.resolve({
+          ok: true,
+          json: async () => ({ id: 1, patient_id: "P-TEST2", full_name: "Asha Rao", age: 30, mobile: "9876543210" }),
+        });
+      }
       if (String(url).endsWith("/api/appointments/confirm")) {
         return Promise.resolve({
           ok: true,
@@ -152,7 +164,12 @@ describe("CareRoute Conversational AI Frontend", () => {
       expect(screen.getByRole("heading", { name: "Dr. Ananya Sharma" })).toBeInTheDocument();
     });
 
-    const confirmBtn = screen.getByRole("button", { name: /Confirm Appointment/i });
+    await user.type(screen.getByPlaceholderText(/Full Name/i), "Asha Rao");
+    await user.type(screen.getByPlaceholderText("Age *"), "30");
+    await user.type(screen.getByPlaceholderText(/Mobile Number/i), "9876543210");
+    await user.click(screen.getByRole("button", { name: /Save Patient Details/i }));
+
+    const confirmBtn = await screen.findByRole("button", { name: /Confirm Appointment/i });
     expect(confirmBtn).toBeDisabled();
     await user.click(screen.getByRole("checkbox", { name: /explicitly confirm booking/i }));
     await user.click(confirmBtn);
@@ -163,7 +180,7 @@ describe("CareRoute Conversational AI Frontend", () => {
   });
 
   it("renders prominent Emergency banner when emergency is detected", async () => {
-    vi.spyOn(globalThis, "fetch").mockImplementation((url) => {
+    vi.spyOn(globalThis, "fetch").mockImplementation((url, options) => {
       if (String(url).endsWith("/health")) {
         return Promise.resolve({ ok: true, json: async () => ({ status: "ok", llm_enabled: true }) });
       }
@@ -208,7 +225,7 @@ describe("CareRoute Conversational AI Frontend", () => {
   });
 
   it("shows transparent provider error with Retry button without silent fallback", async () => {
-    vi.spyOn(globalThis, "fetch").mockImplementation((url) => {
+    vi.spyOn(globalThis, "fetch").mockImplementation((url, options) => {
       if (String(url).endsWith("/health")) {
         return Promise.resolve({ ok: true, json: async () => ({ status: "ok", llm_enabled: false }) });
       }

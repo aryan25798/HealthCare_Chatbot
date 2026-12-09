@@ -17,7 +17,8 @@ def main() -> None:
     parser.add_argument("--username", required=True)
     parser.add_argument("--full-name", required=True)
     parser.add_argument("--password", required=True)
-    parser.add_argument("--role", choices=["STAFF", "ADMIN"], default="ADMIN")
+    parser.add_argument("--role", choices=["STAFF", "RECEPTIONIST", "DOCTOR", "ADMIN"], default="ADMIN")
+    parser.add_argument("--must-change-password", action="store_true")
     args = parser.parse_args()
 
     init_db()
@@ -27,6 +28,7 @@ def main() -> None:
             full_name=args.full_name,
             password=args.password,
             role=args.role,
+            must_change_password=args.must_change_password,
         )
         print(f"Created {user.role} user '{user.username}' (id={user.id}).")
 

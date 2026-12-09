@@ -47,6 +47,7 @@ from app.services.emergency_checker import EmergencySafetyChecker
 from app.services.gemini_router import GeminiRouter
 from app.services.knowledge_service import HospitalKnowledgeService
 from app.services.logging_service import LoggingService
+from app.services.patient_service import PatientService
 from app.services.openai_router import HybridTriageRouter, OpenAIRouter
 from app.services.retention_service import RetentionService
 from app.services.rule_based_router import RuleBasedRouter
@@ -504,6 +505,8 @@ def _execute_converse_turn(
         duration_ms=turn.duration_ms,
         emergency=False,
         doctor=turn.doctor,
+        doctors=turn.doctors,
+        patient_profile_required=turn.patient_profile_required,
         booking_proposal=turn.booking_proposal,
         tools_invoked=turn.tools_invoked,
         token_usage=turn.token_usage,
@@ -643,6 +646,8 @@ def converse_stream(
                 duration_ms=final_turn.duration_ms,
                 emergency=False,
                 doctor=final_turn.doctor,
+                doctors=final_turn.doctors,
+                patient_profile_required=final_turn.patient_profile_required,
                 booking_proposal=final_turn.booking_proposal,
                 tools_invoked=final_turn.tools_invoked,
                 token_usage=final_turn.token_usage,
@@ -682,11 +687,16 @@ def confirm_appointment_booking(
             detail=f"Active doctor {payload.doctor_id} not found.",
         )
 
+    profile = PatientService(db).get_profile(session.patient_id)
     booking = adapter.book_slot(
         patient_id=session.patient_id,
         doctor=candidate,
         doctor_type=payload.doctor_type,
         selected_slot=payload.slot,
+        appointment_date=payload.appointment_date,
+        patient_name=profile.full_name if profile else None,
+        patient_mobile=profile.mobile if profile else None,
+        idempotency_key=payload.idempotency_key,
     )
     LoggingService(db).record(
         patient_id=session.patient_id,
@@ -801,7 +811,8 @@ def staff_login(
         token=token,
         username=user.username,
         full_name=user.full_name,
-        role="ADMIN" if user.role == "ADMIN" else "STAFF",
+        role=user.role if user.role in {"ADMIN", "RECEPTIONIST", "DOCTOR", "STAFF"} else "STAFF",
+        must_change_password=bool(user.must_change_password),
         expires_in_seconds=STAFF_SESSION_TTL_SECONDS,
     )
 

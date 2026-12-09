@@ -13,7 +13,9 @@ import { TRANSLATIONS } from "./i18n/translations";
 import {
   confirmAppointmentBooking,
   createSession,
+  fetchMyProfile,
   resetConversation,
+  saveMyProfile,
   streamConversation,
 } from "./services/api";
 
@@ -55,6 +57,7 @@ export function App() {
   const [timeline, setTimeline] = useState([]);
 
   const [latestResult, setLatestResult] = useState(null);
+  const [patientProfile, setPatientProfile] = useState(null);
   const [assessmentDrawerOpen, setAssessmentDrawerOpen] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [isBooking, setIsBooking] = useState(false);
@@ -69,8 +72,18 @@ export function App() {
     createSession("personal")
       .then((created) => {
         if (!active) return;
-        setSessionToken(created.session_token || "");
+        const tok = created.session_token || "";
+        setSessionToken(tok);
         if (created.patient_id) setPatientId(created.patient_id);
+        if (tok) {
+          fetchMyProfile(tok)
+            .then((res) => {
+              if (active && res?.registered && res.profile) {
+                setPatientProfile(res.profile);
+              }
+            })
+            .catch(() => {});
+        }
       })
       .catch(() => {
         // Offline / local fallback
@@ -204,14 +217,19 @@ export function App() {
           appointment: null,
         });
         setAssessmentDrawerOpen(true);
-      } else if (donePayload.doctor) {
+      } else if (donePayload.doctor || (Array.isArray(donePayload.doctors) && donePayload.doctors.length > 0)) {
+        const docs = Array.isArray(donePayload.doctors) && donePayload.doctors.length > 0
+          ? donePayload.doctors
+          : [donePayload.doctor];
+        const primaryDoc = docs[0];
         setLatestResult({
-          type: donePayload.doctor.doctor_type === "GENERAL" ? "PHYSICIAN" : "SPECIALIST",
+          type: primaryDoc.doctor_type === "GENERAL" ? "PHYSICIAN" : "SPECIALIST",
           priority: "NORMAL",
-          doctor: donePayload.doctor,
+          doctor: primaryDoc,
+          doctors: docs,
           procedure: [
-            `Consult ${donePayload.doctor.name} (${donePayload.doctor.qualification_or_specialty}).`,
-            "Carry previous medical reports and current medicine list.",
+            `Review eligible doctors and choose a date within the next 30 days.`,
+            "Complete your patient details and confirm your preferred slot.",
           ],
           disclaimer: donePayload.disclaimer,
           appointment: null,
@@ -238,25 +256,35 @@ export function App() {
     }
   };
 
-  const handleConfirmBooking = async (selectedSlot) => {
-    if (!latestResult?.doctor || !selectedSlot || isBooking) return;
+  const handleSaveProfile = async (payload) => {
+    const saved = await saveMyProfile(sessionToken, payload);
+    setPatientProfile(saved);
+    return saved;
+  };
+
+  const handleConfirmBooking = async (selectedSlot, chosenDoctor = null, chosenDate = null) => {
+    const targetDoctor = chosenDoctor || latestResult?.doctor;
+    if (!targetDoctor || !selectedSlot || isBooking) return;
     setIsBooking(true);
     setApiError("");
     try {
+      const idempotencyKey = `${patientId}-${targetDoctor.doctor_id}-${chosenDate || "today"}-${selectedSlot}-${Date.now()}`;
       const booking = await confirmAppointmentBooking({
-        doctor_id: latestResult.doctor.doctor_id,
-        doctor_type: latestResult.doctor.doctor_type,
+        doctor_id: targetDoctor.doctor_id,
+        doctor_type: targetDoctor.doctor_type,
         slot: selectedSlot,
+        appointment_date: chosenDate,
+        idempotency_key: idempotencyKey,
         sessionToken,
       });
       setLatestResult((prev) => {
         if (!prev) return prev;
         const remainingSlots = booking.booked
-          ? (prev.doctor?.available_slots || []).filter((s) => s !== selectedSlot)
-          : prev.doctor?.available_slots || [];
+          ? (targetDoctor.available_slots || []).filter((s) => s !== selectedSlot)
+          : targetDoctor.available_slots || [];
         return {
           ...prev,
-          doctor: prev.doctor ? { ...prev.doctor, available_slots: remainingSlots } : null,
+          doctor: { ...targetDoctor, available_slots: remainingSlots },
           appointment: booking,
         };
       });
@@ -370,7 +398,16 @@ export function App() {
               <div className="sheet-panel right" onClick={(e) => e.stopPropagation()}>
                 <TriageResult
                   result={latestResult}
+                  sessionToken={sessionToken}
+                  patientProfile={patientProfile}
+                  onSaveProfile={handleSaveProfile}
                   onConfirmBooking={handleConfirmBooking}
+                  onRejectDoctor={(doc) => {
+                    setAssessmentDrawerOpen(false);
+                    sendMessageToAgent(
+                      `I don't want ${doc.name} (${doc.doctor_id}). Please show me other eligible doctors.`
+                    );
+                  }}
                   isBooking={isBooking}
                   onViewAppointments={() => {
                     setAssessmentDrawerOpen(false);

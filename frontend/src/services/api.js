@@ -77,6 +77,8 @@ export async function confirmAppointmentBooking({
   doctor_id,
   doctor_type,
   slot,
+  appointment_date = null,
+  idempotency_key = null,
   sessionToken,
 }) {
   const response = await fetch(`${API_BASE_URL}/api/appointments/confirm`, {
@@ -86,7 +88,13 @@ export async function confirmAppointmentBooking({
       Accept: "application/json",
       "X-Patient-Session": sessionToken,
     },
-    body: JSON.stringify({ doctor_id, doctor_type, slot }),
+    body: JSON.stringify({
+      doctor_id,
+      doctor_type,
+      slot,
+      appointment_date,
+      idempotency_key,
+    }),
   });
   if (!response.ok) {
     let detail = `Booking failed (${response.status})`;
@@ -416,6 +424,135 @@ export async function rescheduleAppointment(appointmentId, slot, sessionToken) {
   }
   return response.json();
 }
+
+export async function fetchMyProfile(sessionToken) {
+  const response = await fetch(`${API_BASE_URL}/api/patients/me`, {
+    headers: { Accept: "application/json", "X-Patient-Session": sessionToken },
+  });
+  if (!response.ok) throw new Error(`Profile load failed (${response.status})`);
+  return response.json();
+}
+
+export async function saveMyProfile(sessionToken, payload) {
+  const response = await fetch(`${API_BASE_URL}/api/patients/me`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+      "X-Patient-Session": sessionToken,
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!response.ok) {
+    let detail = `Unable to save patient details (${response.status})`;
+    try {
+      const err = await response.json();
+      if (typeof err?.detail === "string") detail = err.detail;
+    } catch {
+      // ignore
+    }
+    throw new Error(detail);
+  }
+  return response.json();
+}
+
+export async function fetchMyNotifications(sessionToken) {
+  const response = await fetch(`${API_BASE_URL}/api/notifications/me`, {
+    headers: { Accept: "application/json", "X-Patient-Session": sessionToken },
+  });
+  if (!response.ok) return [];
+  return response.json();
+}
+
+export async function fetchDoctorAvailability(doctorType, doctorId, date, sessionToken = "") {
+  const headers = { Accept: "application/json" };
+  if (sessionToken) headers["X-Patient-Session"] = sessionToken;
+  const response = await fetch(
+    `${API_BASE_URL}/api/doctors/${encodeURIComponent(doctorType)}/${encodeURIComponent(doctorId)}/availability?date=${encodeURIComponent(date)}`,
+    { headers },
+  );
+  if (!response.ok) throw new Error(`Unable to fetch availability (${response.status})`);
+  return response.json();
+}
+
+export const staffChangePassword = (token, current_password, new_password) =>
+  adminFetch("/api/staff/change-password", token, {
+    method: "POST",
+    body: JSON.stringify({ current_password, new_password }),
+  });
+
+export const fetchAdminDashboard = (token) => adminFetch("/api/admin/dashboard", token);
+
+export const adminListAppointments = (token, params = {}) => {
+  const qs = new URLSearchParams();
+  Object.entries(params).forEach(([k, v]) => {
+    if (v !== undefined && v !== null && String(v).trim() !== "") qs.set(k, String(v));
+  });
+  return adminFetch(`/api/admin/appointments?${qs.toString()}`, token);
+};
+
+export const adminUpdateAppointmentStatus = (token, id, payload) =>
+  adminFetch(`/api/admin/appointments/${id}/status`, token, {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
+
+export const adminListPatients = (token, q = "") =>
+  adminFetch(`/api/admin/patients?q=${encodeURIComponent(q)}&limit=50&offset=0`, token);
+
+export const adminListGps = (token, limit = 50, offset = 0) =>
+  adminFetch(`/api/admin/gps?limit=${limit}&offset=${offset}`, token);
+
+export const adminSaveGp = (token, payload) =>
+  adminFetch("/api/admin/gps", token, { method: "POST", body: JSON.stringify(payload) });
+
+export const adminToggleGp = (token, doctorId) =>
+  adminFetch(`/api/admin/gps/${encodeURIComponent(doctorId)}/toggle`, token, { method: "PATCH" });
+
+export const adminSyncGps = (token) =>
+  adminFetch("/api/admin/gps/sync", token, { method: "POST" });
+
+export const adminReconcileGps = (token) => adminFetch("/api/admin/gps/reconcile", token);
+
+export async function adminImportGps(token, file) {
+  const formData = new FormData();
+  formData.append("file", file);
+  const response = await fetch(`${API_BASE_URL}/api/admin/gps/import`, {
+    method: "POST",
+    headers: { "X-Staff-Token": token },
+    body: formData,
+  });
+  if (!response.ok) {
+    let detail = `Import failed (${response.status})`;
+    try {
+      const err = await response.json();
+      if (typeof err?.detail === "string") detail = err.detail;
+    } catch {
+      // ignore
+    }
+    throw new Error(detail);
+  }
+  return response.json();
+}
+
+export const adminListLeaves = (token) => adminFetch("/api/admin/leaves", token);
+
+export const adminCreateLeave = (token, payload) =>
+  adminFetch("/api/admin/leaves", token, { method: "POST", body: JSON.stringify(payload) });
+
+export const adminToggleLeave = (token, id) =>
+  adminFetch(`/api/admin/leaves/${id}/toggle`, token, { method: "PATCH" });
+
+export const adminListHolidays = (token) => adminFetch("/api/admin/holidays", token);
+
+export const adminCreateHoliday = (token, payload) =>
+  adminFetch("/api/admin/holidays", token, { method: "POST", body: JSON.stringify(payload) });
+
+export const adminDeleteHoliday = (token, id) =>
+  adminFetch(`/api/admin/holidays/${id}`, token, { method: "DELETE" });
+
+export const adminOperationalReport = (token, period = "weekly") =>
+  adminFetch(`/api/admin/reports/summary?period=${encodeURIComponent(period)}`, token);
 
 export async function cancelAppointment(appointmentId, sessionToken) {
   const response = await fetch(`${API_BASE_URL}/api/appointments/${appointmentId}`, {

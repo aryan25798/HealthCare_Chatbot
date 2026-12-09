@@ -134,11 +134,13 @@ def test_appointment_reschedule_cancel_and_idor_protection(hospital_client):
     assert resched.json()["booked"] is True
     assert resched.json()["slot"] == "10:30 AM"
 
-    # Cancel frees 10:30 AM so patient 2 can now book it
+    # Cancel marks CANCELLED and frees 10:30 AM so patient 2 can now book it
     cancelled = hospital_client.delete(f"/api/appointments/{appt_id}", headers=h1)
     assert cancelled.status_code == 200
     assert cancelled.json()["cancelled"] is True
-    assert hospital_client.get("/api/appointments/me", headers=h1).json() == []
+    p1_appts_after = hospital_client.get("/api/appointments/me", headers=h1).json()
+    assert len(p1_appts_after) == 1
+    assert p1_appts_after[0]["status"] == "CANCELLED"
 
     rebook = hospital_client.post(
         "/api/appointments/confirm",

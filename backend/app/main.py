@@ -11,12 +11,15 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
+from app.api.hospital_routes import hospital_router
 from app.api.routes import router as api_router
 from app.config import get_settings
 from app.database.session import SessionLocal, init_db
+from app.services.gp_sync_service import seed_general_physicians_from_excel
 from app.services.knowledge_service import HospitalKnowledgeService
 from app.services.logging_service import LoggingService
 from app.services.retention_service import RetentionService
+from app.services.scheduling_service import get_schedule_settings, release_expired_holds
 from app.services.session_service import SessionService
 from app.sources.excel_gp_source import ensure_sample_gp_excel
 from scripts.seed_specialists import seed_specialists
@@ -33,7 +36,10 @@ async def lifespan(_app: FastAPI):
     ensure_sample_gp_excel(Path(settings.gp_excel_path))
     with SessionLocal() as db:
         seed_specialists(db)
+        seed_general_physicians_from_excel(db, settings.gp_excel_path)
         HospitalKnowledgeService(db).seed_defaults()
+        get_schedule_settings(db)
+        release_expired_holds(db)
         SessionService(db).cleanup_expired_sessions()
         RetentionService(db).purge_old_records(settings.data_retention_days)
     yield
@@ -69,8 +75,8 @@ def create_app() -> FastAPI:
     async def security_and_rate_limit_middleware(request: Request, call_next):
         request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
 
-        # Enforce request body size limit on POST
-        if request.method == "POST":
+        # Enforce request body size limit on POST (skip 5 MB Excel import endpoint)
+        if request.method == "POST" and request.url.path != "/api/admin/gps/import":
             content_length = request.headers.get("content-length")
             if content_length and content_length.isdigit() and int(content_length) > MAX_REQUEST_BYTES:
                 return JSONResponse(
@@ -79,10 +85,13 @@ def create_app() -> FastAPI:
                     headers={"X-Request-ID": request_id},
                 )
 
-        # Sliding-window rate limit on triage & session endpoints
+        # Sliding-window rate limit on triage, session, and staff login endpoints
         if settings.rate_limit_per_minute > 0 and request.url.path in {
             "/api/chat",
             "/api/sessions",
+            "/api/staff/login",
+            "/api/converse",
+            "/api/converse/stream",
         }:
             client_ip = request.client.host if request.client else "unknown"
             now = time.monotonic()
@@ -145,6 +154,7 @@ def create_app() -> FastAPI:
         )
 
     app.include_router(api_router)
+    app.include_router(hospital_router)
 
     @app.get("/health")
     def health_check() -> dict[str, object]:

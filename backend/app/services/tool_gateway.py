@@ -1,11 +1,9 @@
 """Policy-controlled Tool & MCP Gateway enforcing least-privilege hospital access."""
 
-import json
+from datetime import datetime, timezone
 import re
 from typing import Any, Optional
-import openpyxl
 from pydantic import BaseModel, Field, ValidationError
-from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.adapters.hospital_adapter import HospitalBookingAdapter, get_hospital_adapter
@@ -14,6 +12,8 @@ from app.schemas.triage import DoctorCandidate, KnowledgeCategory, SpecialtyType
 from app.services.appointment_service import AppointmentService
 from app.services.knowledge_service import HospitalKnowledgeService
 from app.services.logging_service import LoggingService
+from app.services.patient_service import PatientService
+from app.services.scheduling_service import hold_slot
 
 
 class SearchKnowledgeArgs(BaseModel):
@@ -21,13 +21,38 @@ class SearchKnowledgeArgs(BaseModel):
     category: Optional[KnowledgeCategory] = None
 
 
+class SearchGpArgs(BaseModel):
+    exclude_doctor_ids: list[str] = Field(default_factory=list)
+    preferred_date: Optional[str] = Field(default=None, max_length=16)
+    branch: Optional[str] = Field(default=None, max_length=80)
+
+
 class SearchSpecialistsArgs(BaseModel):
     specialty: SpecialtyType
+    exclude_doctor_ids: list[str] = Field(default_factory=list)
+    preferred_date: Optional[str] = Field(default=None, max_length=16)
+    branch: Optional[str] = Field(default=None, max_length=80)
 
 
 class CheckAvailabilityArgs(BaseModel):
     doctor_id: str = Field(..., min_length=1, max_length=64)
     doctor_type: str = Field(..., pattern="^(GENERAL|SPECIALIST)$")
+    appointment_date: Optional[str] = Field(default=None, max_length=16)
+
+
+class SavePatientIntakeArgs(BaseModel):
+    full_name: str = Field(..., min_length=2, max_length=120)
+    age: Optional[int] = Field(default=None, ge=0, le=120)
+    date_of_birth: Optional[str] = Field(default=None, max_length=16)
+    mobile: str = Field(..., min_length=10, max_length=24)
+    email: Optional[str] = Field(default=None, max_length=120)
+    gender: Optional[str] = Field(default=None, max_length=16)
+    is_existing_patient: bool = False
+    existing_mrn: Optional[str] = Field(default=None, max_length=64)
+    guardian_name: Optional[str] = Field(default=None, max_length=120)
+    guardian_relation: Optional[str] = Field(default=None, max_length=48)
+    preferred_date: Optional[str] = Field(default=None, max_length=16)
+    preferred_time: Optional[str] = Field(default=None, max_length=32)
 
 
 class ProposeBookingArgs(BaseModel):
@@ -35,6 +60,7 @@ class ProposeBookingArgs(BaseModel):
     doctor_name: str = Field(..., min_length=1, max_length=120)
     doctor_type: str = Field(..., pattern="^(GENERAL|SPECIALIST)$")
     slot: str = Field(..., min_length=1, max_length=64)
+    appointment_date: Optional[str] = Field(default=None, max_length=16)
 
 
 def _sanitize_untrusted_text(value: str) -> str:
@@ -47,11 +73,7 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
     {
         "name": "get_hospital_info",
         "description": "Retrieve CareRoute hospital departments, OPD hours, and emergency contact numbers.",
-        "parameters": {
-            "type": "object",
-            "properties": {},
-            "required": [],
-        },
+        "parameters": {"type": "object", "properties": {}, "required": []},
     },
     {
         "name": "search_hospital_knowledge",
@@ -70,16 +92,20 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
     },
     {
         "name": "search_general_physicians",
-        "description": "Search active General Physicians from the hospital GP Excel directory. Use ONLY after assessing that the patient needs a general physician.",
+        "description": "Search multiple active General Physicians with real slots for a date (default today). Pass exclude_doctor_ids if the patient rejected a doctor.",
         "parameters": {
             "type": "object",
-            "properties": {},
+            "properties": {
+                "exclude_doctor_ids": {"type": "array", "items": {"type": "string"}},
+                "preferred_date": {"type": "string"},
+                "branch": {"type": "string"},
+            },
             "required": [],
         },
     },
     {
         "name": "search_specialists",
-        "description": "Search active Specialist doctors from the hospital database for a specific specialty. Use ONLY after assessing that the patient needs a specialist.",
+        "description": "Search multiple active Specialist doctors for a specialty with real slots for a date (default today). Pass exclude_doctor_ids if the patient rejected a doctor.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -94,26 +120,57 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
                         "gastroenterology",
                         "pediatrics",
                     ],
-                }
+                },
+                "exclude_doctor_ids": {"type": "array", "items": {"type": "string"}},
+                "preferred_date": {"type": "string"},
+                "branch": {"type": "string"},
             },
             "required": ["specialty"],
         },
     },
     {
         "name": "check_appointment_availability",
-        "description": "Check real unbooked appointment slots for a specific doctor_id and doctor_type (GENERAL or SPECIALIST).",
+        "description": "Check real unbooked appointment slots for a specific doctor_id, doctor_type, and optional appointment_date (YYYY-MM-DD within 30 days).",
         "parameters": {
             "type": "object",
             "properties": {
                 "doctor_id": {"type": "string"},
                 "doctor_type": {"type": "string", "enum": ["GENERAL", "SPECIALIST"]},
+                "appointment_date": {"type": "string"},
             },
             "required": ["doctor_id", "doctor_type"],
         },
     },
     {
+        "name": "check_patient_registration",
+        "description": "Check if mandatory patient registration details (full name, age/DOB, mobile, guardian for minors) have already been collected in this session.",
+        "parameters": {"type": "object", "properties": {}, "required": []},
+    },
+    {
+        "name": "save_patient_intake",
+        "description": "Save and validate mandatory patient details before booking an appointment.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "full_name": {"type": "string"},
+                "age": {"type": "integer"},
+                "date_of_birth": {"type": "string"},
+                "mobile": {"type": "string"},
+                "email": {"type": "string"},
+                "gender": {"type": "string"},
+                "is_existing_patient": {"type": "boolean"},
+                "existing_mrn": {"type": "string"},
+                "guardian_name": {"type": "string"},
+                "guardian_relation": {"type": "string"},
+                "preferred_date": {"type": "string"},
+                "preferred_time": {"type": "string"},
+            },
+            "required": ["full_name", "mobile"],
+        },
+    },
+    {
         "name": "propose_appointment_booking",
-        "description": "Prepare an appointment confirmation proposal for a patient-selected doctor and unbooked slot. Does NOT book until the patient clicks Confirm.",
+        "description": "Hold and prepare an appointment confirmation proposal ONLY after mandatory patient registration is complete. Does NOT confirm until the patient clicks Confirm.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -121,6 +178,7 @@ TOOL_DECLARATIONS: list[dict[str, Any]] = [
                 "doctor_name": {"type": "string"},
                 "doctor_type": {"type": "string", "enum": ["GENERAL", "SPECIALIST"]},
                 "slot": {"type": "string"},
+                "appointment_date": {"type": "string"},
             },
             "required": ["doctor_id", "doctor_name", "doctor_type", "slot"],
         },
@@ -146,7 +204,9 @@ class PolicyControlledToolGateway:
         self.adapter = adapter or get_hospital_adapter(db, settings)
         self._doctor_source_used: Optional[str] = None
         self.last_doctor: Optional[dict[str, Any]] = None
+        self.last_doctors: list[dict[str, Any]] = []
         self.last_slots: list[str] = []
+        self.patient_profile_required: bool = False
         self.booking_proposal: Optional[dict[str, Any]] = None
         self.tools_invoked: list[str] = []
 
@@ -201,9 +261,16 @@ class PolicyControlledToolGateway:
             if tool_name == "search_general_physicians":
                 if self._doctor_source_used == "DB":
                     return {"error": "Policy violation: cannot query GP Excel after querying Specialist DB in the same turn."}
+                args = SearchGpArgs.model_validate(raw_args or {})
                 self._doctor_source_used = "EXCEL"
-                gp = self.adapter.find_general_physician()
-                if gp is None:
+                docs = self.adapter.find_general_physicians(
+                    limit=5,
+                    exclude_ids=args.exclude_doctor_ids,
+                    branch=args.branch,
+                    target_date=args.preferred_date,
+                    patient_id=self.patient_id,
+                )
+                if not docs:
                     self.logger.record(
                         patient_id=self.patient_id,
                         route="GENERAL",
@@ -212,36 +279,38 @@ class PolicyControlledToolGateway:
                         status="REFER",
                         duration_ms=0,
                     )
-                    return {"found": False, "message": "No active GP available. Refer to nearest hospital OPD."}
-                slots = self.adapter.get_unbooked_slots(gp)
-                doc = {
-                    "doctor_id": gp.doctor_id,
-                    "name": _sanitize_untrusted_text(gp.name),
-                    "qualification_or_specialty": _sanitize_untrusted_text(gp.qualification_or_specialty),
-                    "description": _sanitize_untrusted_text(gp.description),
-                    "doctor_type": "GENERAL",
-                    "available_slots": slots,
-                }
-                self.last_doctor = doc
-                self.last_slots = slots
+                    return {"found": False, "doctors": [], "message": "No active GP available matching filters."}
+                for d in docs:
+                    d["name"] = _sanitize_untrusted_text(d["name"])
+                    d["description"] = _sanitize_untrusted_text(d["description"])
+                self.last_doctors = docs
+                self.last_doctor = docs[0]
+                self.last_slots = docs[0].get("available_slots", [])
                 self.logger.record(
                     patient_id=self.patient_id,
                     route="GENERAL",
                     priority="NORMAL",
                     source_used="EXCEL",
-                    doctor_id=gp.doctor_id,
+                    doctor_id=docs[0]["doctor_id"],
                     status="SUCCESS",
                     duration_ms=0,
                 )
-                return {"found": True, "doctor": doc}
+                return {"found": True, "doctor": docs[0], "doctors": docs}
 
             if tool_name == "search_specialists":
                 if self._doctor_source_used == "EXCEL":
                     return {"error": "Policy violation: cannot query Specialist DB after querying GP Excel in the same turn."}
                 args = SearchSpecialistsArgs.model_validate(raw_args)
                 self._doctor_source_used = "DB"
-                spec = self.adapter.find_specialist(args.specialty)
-                if spec is None:
+                docs = self.adapter.find_specialists(
+                    args.specialty,
+                    limit=5,
+                    exclude_ids=args.exclude_doctor_ids,
+                    branch=args.branch,
+                    target_date=args.preferred_date,
+                    patient_id=self.patient_id,
+                )
+                if not docs:
                     self.logger.record(
                         patient_id=self.patient_id,
                         route="SPECIALIST",
@@ -250,28 +319,23 @@ class PolicyControlledToolGateway:
                         status="REFER",
                         duration_ms=0,
                     )
-                    return {"found": False, "message": f"No active {args.specialty} specialist available."}
-                slots = self.adapter.get_unbooked_slots(spec)
-                doc = {
-                    "doctor_id": spec.doctor_id,
-                    "name": _sanitize_untrusted_text(spec.name),
-                    "qualification_or_specialty": _sanitize_untrusted_text(spec.qualification_or_specialty),
-                    "description": _sanitize_untrusted_text(spec.description),
-                    "doctor_type": "SPECIALIST",
-                    "available_slots": slots,
-                }
-                self.last_doctor = doc
-                self.last_slots = slots
+                    return {"found": False, "doctors": [], "message": f"No active {args.specialty} specialist available."}
+                for d in docs:
+                    d["name"] = _sanitize_untrusted_text(d["name"])
+                    d["description"] = _sanitize_untrusted_text(d["description"])
+                self.last_doctors = docs
+                self.last_doctor = docs[0]
+                self.last_slots = docs[0].get("available_slots", [])
                 self.logger.record(
                     patient_id=self.patient_id,
                     route="SPECIALIST",
                     priority="NORMAL",
                     source_used="DB",
-                    doctor_id=spec.doctor_id,
+                    doctor_id=docs[0]["doctor_id"],
                     status="SUCCESS",
                     duration_ms=0,
                 )
-                return {"found": True, "doctor": doc}
+                return {"found": True, "doctor": docs[0], "doctors": docs}
 
             if tool_name == "check_appointment_availability":
                 args = CheckAvailabilityArgs.model_validate(raw_args)
@@ -282,12 +346,64 @@ class PolicyControlledToolGateway:
                 )
                 if candidate is None:
                     return {"found": False, "available_slots": [], "message": "Doctor not found."}
-                slots = self.adapter.get_unbooked_slots(candidate)
+                date_str = args.appointment_date or datetime.now(timezone.utc).date().isoformat()
+                slots = self.adapter.get_unbooked_slots(
+                    candidate, target_date=date_str, patient_id=self.patient_id
+                )
                 self.last_slots = slots
-                return {"found": True, "doctor_id": candidate.doctor_id, "available_slots": slots}
+                return {
+                    "found": True,
+                    "doctor_id": candidate.doctor_id,
+                    "appointment_date": date_str,
+                    "available_slots": slots,
+                }
+
+            if tool_name == "check_patient_registration":
+                profile = PatientService(self.db).get_profile(self.patient_id)
+                if profile is None:
+                    self.patient_profile_required = True
+                    return {
+                        "registered": False,
+                        "required_fields": ["full_name", "age_or_dob", "mobile", "guardian_name (if under 18)"],
+                    }
+                self.patient_profile_required = False
+                return {
+                    "registered": True,
+                    "patient_id": profile.patient_id,
+                    "full_name": profile.full_name,
+                    "age": profile.age,
+                    "mobile": profile.mobile,
+                    "is_existing_patient": profile.is_existing_patient,
+                }
+
+            if tool_name == "save_patient_intake":
+                args = SavePatientIntakeArgs.model_validate(raw_args)
+                try:
+                    profile = PatientService(self.db).upsert_profile(
+                        self.patient_id,
+                        **args.model_dump(),
+                    )
+                    self.patient_profile_required = False
+                    return {
+                        "saved": True,
+                        "patient_id": profile.patient_id,
+                        "full_name": profile.full_name,
+                        "mobile": profile.mobile,
+                    }
+                except ValueError as exc:
+                    self.patient_profile_required = True
+                    return {"saved": False, "error": str(exc)}
 
             if tool_name == "propose_appointment_booking":
                 args = ProposeBookingArgs.model_validate(raw_args)
+                profile = PatientService(self.db).get_profile(self.patient_id)
+                if profile is None:
+                    self.patient_profile_required = True
+                    return {
+                        "proposed": False,
+                        "patient_profile_required": True,
+                        "message": "Patient details (full name, age/DOB, mobile) must be collected before scheduling an appointment.",
+                    }
                 candidate = (
                     self._find_gp_by_id(args.doctor_id)
                     if args.doctor_type == "GENERAL"
@@ -295,23 +411,38 @@ class PolicyControlledToolGateway:
                 )
                 if candidate is None:
                     return {"proposed": False, "message": "Doctor not found."}
-                slots = self.adapter.get_unbooked_slots(candidate)
+                date_str = args.appointment_date or datetime.now(timezone.utc).date().isoformat()
+                slots = self.adapter.get_unbooked_slots(
+                    candidate, target_date=date_str, patient_id=self.patient_id
+                )
                 if args.slot not in slots:
                     return {
                         "proposed": False,
-                        "message": f"Slot {args.slot} is not available. Available slots: {', '.join(slots) or 'None'}.",
+                        "message": f"Slot {args.slot} on {date_str} is not available. Available slots: {', '.join(slots) or 'None'}.",
                     }
+                hold_res = hold_slot(
+                    self.db,
+                    patient_id=self.patient_id,
+                    doctor_id=candidate.doctor_id,
+                    appointment_date=date_str,
+                    slot=args.slot,
+                )
+                if not hold_res.get("held"):
+                    return {"proposed": False, "message": hold_res.get("message", "Unable to hold slot.")}
                 self.booking_proposal = {
                     "doctor_id": candidate.doctor_id,
                     "doctor_name": candidate.name,
                     "doctor_type": args.doctor_type,
+                    "appointment_date": date_str,
                     "slot": args.slot,
+                    "hold_token": hold_res.get("hold_token"),
+                    "patient_name": profile.full_name,
                     "requires_explicit_confirmation": True,
                 }
                 return {
                     "proposed": True,
                     "booking_proposal": self.booking_proposal,
-                    "note": "Ask the patient to click Confirm Appointment in the UI to finalize.",
+                    "note": "Ask the patient to review and click Confirm Appointment in the UI to finalize.",
                 }
 
         except ValidationError as exc:
